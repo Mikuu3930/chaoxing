@@ -5,33 +5,28 @@ on:
   workflow_dispatch:
 
 jobs:
+
   build-windows:
     runs-on: windows-latest
-    strategy:
-      matrix:
-        include:
-          - architecture: x64
-            name: win64
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-          architecture: ${{ matrix.architecture }}
+          architecture: x64
 
       - name: Install requirements
         run: |
           pip install -r requirements.txt
           pip install pyinstaller
 
-      - name: Build Windows binary
+      - name: Build Windows
         run: |
           pyinstaller -F main.py -n chaoxing --add-data "resource;resource" --hidden-import=chardet
 
-      - name: Create release package
+      - name: Package
         shell: cmd
         run: |
           mkdir release
@@ -45,6 +40,57 @@ jobs:
           name: win64
           path: release/chaoxing-win64.zip
 
+
+  build-linux-glibc:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            name: linux-x64
+            bin: chaoxing-linux-x64
+          - arch: arm64
+            platform: linux/arm64
+            name: linux-arm64
+            bin: chaoxing-linux-arm64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - name: Build glibc binary
+        run: |
+          docker run --rm --platform=${{ matrix.platform }} \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            python:3.13-slim \
+            bash -lc '
+              apt update
+              apt install -y gcc build-essential zip
+
+              pip install -r requirements.txt
+              pip install pyinstaller
+
+              pyinstaller -F main.py \
+                -n chaoxing \
+                --add-data "resource:resource" \
+                --hidden-import=chardet
+
+              mkdir -p release
+              cp dist/chaoxing release/${{ matrix.bin }}
+              cp config_template.ini release/
+              cd release
+              zip ${{ matrix.bin }}.zip ${{ matrix.bin }} config_template.ini
+            '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: release/${{ matrix.bin }}.zip
+
+
   build-linux-musl:
     runs-on: ubuntu-latest
     strategy:
@@ -52,18 +98,17 @@ jobs:
         include:
           - platform: linux/amd64
             name: linux-musl-x64
-            bin_name: chaoxing-linux-musl-x64
+            bin: chaoxing-linux-musl-x64
           - platform: linux/arm64
             name: linux-musl-arm64
-            bin_name: chaoxing-linux-musl-arm64
+            bin: chaoxing-linux-musl-arm64
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@v3
 
-      - name: Build musl binary in Alpine
+      - name: Build musl binary
         run: |
           docker run --rm --platform=${{ matrix.platform }} \
             -v "${{ github.workspace }}:/work" \
@@ -72,18 +117,13 @@ jobs:
             sh -lc '
               apk add --no-cache \
                 build-base \
-                gcc \
-                g++ \
                 musl-dev \
                 linux-headers \
-                zlib-dev \
                 libffi-dev \
                 openssl-dev \
-                patchelf \
-                upx \
+                zlib-dev \
                 zip
 
-              python -m pip install --upgrade pip setuptools wheel
               pip install -r requirements.txt
               pip install --no-binary pyinstaller pyinstaller
 
@@ -93,13 +133,13 @@ jobs:
                 --hidden-import=chardet
 
               mkdir -p release
-              cp dist/chaoxing release/${{ matrix.bin_name }}
+              cp dist/chaoxing release/${{ matrix.bin }}
               cp config_template.ini release/
               cd release
-              zip -r ${{ matrix.name }}.zip *
+              zip ${{ matrix.bin }}.zip ${{ matrix.bin }} config_template.ini
             '
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
-          path: release/${{ matrix.name }}.zip
+          path: release/${{ matrix.bin }}.zip
