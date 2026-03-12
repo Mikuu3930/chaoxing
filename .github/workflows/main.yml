@@ -4,15 +4,10 @@ on:
   push:
     branches:
       - main
-    tags:
-      - "v*"
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 jobs:
-  build:
+  build-windows:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -20,34 +15,16 @@ jobs:
       matrix:
         include:
           - runner: windows-latest
-            os_name: windows
             py_arch: x64
             target: win-x64
             exe_name: chaoxing.exe
             archive_name: chaoxing-win-x64.zip
 
           - runner: windows-11-arm
-            os_name: windows
             py_arch: arm64
             target: win-arm64
             exe_name: chaoxing.exe
             archive_name: chaoxing-win-arm64.zip
-
-          - runner: ubuntu-latest
-            os_name: linux
-            py_arch: x64
-            target: linux-x64
-            exe_name: chaoxing
-            archive_name: chaoxing-linux-x64.zip
-
-          # 如果你的仓库里没有这个 runner label，
-          # 改成你仓库 Actions > Runners 里实际可用的 arm64 Linux label
-          - runner: ubuntu-24.04-arm
-            os_name: linux
-            py_arch: arm64
-            target: linux-arm64
-            exe_name: chaoxing
-            archive_name: chaoxing-linux-arm64.zip
 
     steps:
       - name: Checkout
@@ -59,26 +36,24 @@ jobs:
           python-version: "3.13"
           architecture: ${{ matrix.py_arch }}
 
-      - name: Install requirements
+      - name: Install dependencies
+        shell: pwsh
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install pyinstaller
 
-      - name: Build binary (Windows)
-        if: matrix.os_name == 'windows'
+      - name: Build binary
         shell: pwsh
         run: |
-          pyinstaller -F main.py -n "chaoxing" --add-data "resource;resource" --hidden-import=chardet
+          pyinstaller -F main.py `
+            -n "chaoxing" `
+            --clean `
+            --add-data "resource;resource" `
+            --hidden-import=chardet `
+            --collect-all chardet
 
-      - name: Build binary (Linux)
-        if: matrix.os_name == 'linux'
-        shell: bash
-        run: |
-          pyinstaller -F main.py -n "chaoxing" --add-data "resource:resource" --hidden-import=chardet
-
-      - name: Create release package (Windows)
-        if: matrix.os_name == 'windows'
+      - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release | Out-Null
@@ -86,39 +61,130 @@ jobs:
           Copy-Item "config_template.ini" "release/"
           Compress-Archive -Path release/* -DestinationPath "${{ matrix.archive_name }}" -Force
 
-      - name: Create release package (Linux)
-        if: matrix.os_name == 'linux'
-        shell: bash
-        run: |
-          mkdir -p release
-          cp "dist/${{ matrix.exe_name }}" release/
-          cp config_template.ini release/
-          cd release
-          zip -r "../${{ matrix.archive_name }}" .
-
-      - name: Upload workflow artifact
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
           path: ${{ matrix.archive_name }}
 
-  release:
-    name: Create GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
+  build-linux-glibc:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: linux-x64
+            archive_name: chaoxing-linux-x64.zip
+
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+            archive_name: chaoxing-linux-arm64.zip
 
     steps:
-      - name: Download all build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: release-assets
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Show downloaded files
-        run: find release-assets -type f
-
-      - name: Create Release and upload assets
-        uses: softprops/action-gh-release@v2
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          files: release-assets/**/*.zip
-          generate_release_notes: true
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build binary
+        run: |
+          pyinstaller -F main.py \
+            -n "chaoxing" \
+            --clean \
+            --add-data "resource:resource" \
+            --hidden-import=chardet \
+            --collect-all chardet
+
+      - name: Package
+        run: |
+          mkdir -p release
+          cp dist/chaoxing release/
+          cp config_template.ini release/
+          cd release
+          zip -r "../${{ matrix.archive_name }}" .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ matrix.archive_name }}
+
+  build-linux-musl-arm64:
+    name: Build linux-arm64-musl
+    runs-on: ubuntu-24.04-arm
+
+    container:
+      image: alpine:3.20
+
+    steps:
+      - name: Install system packages
+        run: |
+          apk add --no-cache \
+            bash \
+            git \
+            zip \
+            python3 \
+            py3-pip \
+            python3-dev \
+            musl-dev \
+            gcc \
+            g++ \
+            linux-headers \
+            libffi-dev \
+            openssl-dev \
+            patchelf \
+            file
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Create venv and install PyInstaller from source
+        run: |
+          python3 -m venv .venv
+          . .venv/bin/activate
+          pip install --upgrade pip wheel setuptools
+          pip install https://github.com/pyinstaller/pyinstaller/archive/refs/tags/v6.19.0.tar.gz
+
+      - name: Install project dependencies
+        run: |
+          . .venv/bin/activate
+          pip install -r requirements.txt
+
+      - name: Build musl binary
+        run: |
+          . .venv/bin/activate
+          pyinstaller -F main.py \
+            -n "chaoxing" \
+            --clean \
+            --add-data "resource:resource" \
+            --hidden-import=chardet \
+            --collect-all chardet
+
+      - name: Check binary
+        run: |
+          file dist/chaoxing
+
+      - name: Package
+        run: |
+          mkdir -p release
+          cp dist/chaoxing release/
+          cp config_template.ini release/
+          cd release
+          zip -r ../chaoxing-linux-arm64-musl.zip .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64-musl
+          path: chaoxing-linux-arm64-musl.zip
