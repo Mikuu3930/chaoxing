@@ -2,45 +2,123 @@ name: CI
 
 on:
   push:
-
-  # Allows you to run this workflow manually from the Actions tab
+    branches:
+      - main
+    tags:
+      - "v*"
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
-    runs-on: ${{ matrix.os }}
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            architecture: 'x64'
-            name: 'win64'
+          - runner: windows-latest
+            os_name: windows
+            py_arch: x64
+            target: win-x64
+            exe_name: chaoxing.exe
+            archive_name: chaoxing-win-x64.zip
+
+          - runner: windows-11-arm
+            os_name: windows
+            py_arch: arm64
+            target: win-arm64
+            exe_name: chaoxing.exe
+            archive_name: chaoxing-win-arm64.zip
+
+          - runner: ubuntu-latest
+            os_name: linux
+            py_arch: x64
+            target: linux-x64
+            exe_name: chaoxing
+            archive_name: chaoxing-linux-x64.zip
+
+          # 如果你的仓库里没有这个 runner label，
+          # 改成你仓库 Actions > Runners 里实际可用的 arm64 Linux label
+          - runner: ubuntu-24.04-arm
+            os_name: linux
+            py_arch: arm64
+            target: linux-arm64
+            exe_name: chaoxing
+            archive_name: chaoxing-linux-arm64.zip
 
     steps:
-      - uses: actions/checkout@v3
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Set up Python
-        uses: actions/setup-python@v3
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.13'
-          architecture: ${{matrix.architecture}}
+          python-version: "3.13"
+          architecture: ${{ matrix.py_arch }}
 
       - name: Install requirements
         run: |
+          python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install pyinstaller
 
-      - name: Build win bin
-        run: pyinstaller -F main.py -n 'chaoxing' --add-data "resource;resource" --hidden-import=chardet
-
-      - name: Create release package
+      - name: Build binary (Windows)
+        if: matrix.os_name == 'windows'
+        shell: pwsh
         run: |
-          mkdir release
-          copy dist\chaoxing.exe release\
-          copy config_template.ini release\
-          cd release
-          7z a -tzip chaoxing.zip *
+          pyinstaller -F main.py -n "chaoxing" --add-data "resource;resource" --hidden-import=chardet
 
-      - uses: actions/upload-artifact@v4
+      - name: Build binary (Linux)
+        if: matrix.os_name == 'linux'
+        shell: bash
+        run: |
+          pyinstaller -F main.py -n "chaoxing" --add-data "resource:resource" --hidden-import=chardet
+
+      - name: Create release package (Windows)
+        if: matrix.os_name == 'windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Copy-Item "dist/${{ matrix.exe_name }}" "release/"
+          Copy-Item "config_template.ini" "release/"
+          Compress-Archive -Path release/* -DestinationPath "${{ matrix.archive_name }}" -Force
+
+      - name: Create release package (Linux)
+        if: matrix.os_name == 'linux'
+        shell: bash
+        run: |
+          mkdir -p release
+          cp "dist/${{ matrix.exe_name }}" release/
+          cp config_template.ini release/
+          cd release
+          zip -r "../${{ matrix.archive_name }}" .
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}
-          path: 'release/chaoxing.zip'
+          name: ${{ matrix.target }}
+          path: ${{ matrix.archive_name }}
+
+  release:
+    name: Create GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: Show downloaded files
+        run: find release-assets -type f
+
+      - name: Create Release and upload assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/**/*.zip
+          generate_release_notes: true
